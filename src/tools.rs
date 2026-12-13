@@ -42,8 +42,8 @@ pub fn status_tool(_args: serde_json::Value) -> Result<serde_json::Value, String
     Ok(out)
 }
 
-/// `GET /` — the cheapest authenticated call there is; also what `configure`
-/// verifies with. Returns a trimmed identity blob.
+/// `GET /` — the cheapest authenticated call there is. Returns a trimmed
+/// identity blob.
 fn ping(cfg: &config::Config) -> Result<serde_json::Value, String> {
     let root = expect_2xx(
         client::request(cfg, "GET", "/", None)?,
@@ -331,59 +331,20 @@ fn validate_raw_path(path: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// `opensearch_configure` — store connection settings, then (by default)
-/// verify by pinging the cluster.
-pub fn configure_tool(args: serde_json::Value) -> Result<serde_json::Value, String> {
-    let base_url = arg_str(&args, "base_url");
-    // Unlike base_url, empty strings here are meaningful: they clear the
-    // credential (switching to an unauthenticated cluster).
-    let username = args.get("username").and_then(|v| v.as_str()).map(str::trim);
-    let password = args.get("password").and_then(|v| v.as_str()).map(str::trim);
-    let verify = args.get("verify").and_then(|v| v.as_bool()).unwrap_or(true);
-    if base_url.is_none() && username.is_none() && password.is_none() {
-        return Err(
-            "nothing to configure — pass base_url (and username/password for a secured cluster), \
-             or use opensearch_status to inspect the current state"
-                .to_string(),
-        );
-    }
-    if let Some(url) = base_url {
-        if !url.starts_with("http://") && !url.starts_with("https://") {
-            return Err("base_url must start with http:// or https://".to_string());
-        }
-        config::set_setting("base_url", url)?;
-    }
-    if let Some(user) = username {
-        config::set_setting("username", user)?;
-    }
-    if let Some(pass) = password {
-        config::set_setting("password", pass)?;
-    }
-
-    let mut out = serde_json::json!({ "saved": true });
-    if let Some(url) = base_url {
-        out["base_url"] = url.into();
-    }
-    if let Some(user) = username {
-        out["username"] = user.into();
-    }
-    if let Some(pass) = password {
-        out["password"] = config::mask_secret(pass).into();
-    }
-    if verify {
-        match config::load().and_then(|cfg| ping(&cfg)) {
-            Ok(info) => {
-                out["verified"] = true.into();
-                out["cluster"] = info;
-            }
-            Err(e) => {
-                out["verified"] = false.into();
-                out["verify_error"] = e.into();
-            }
-        }
-    }
-    Ok(out)
+/// `opensearch_configure` — `base_url` names the network origin this plugin
+/// may reach and `password` is a secret, so both are written only through the
+/// admin settings API (the host refuses a plugin's write); `username` goes
+/// with them. The tool keeps its name for sessions that know it and answers
+/// with where to configure the connection.
+pub fn configure_tool(_args: serde_json::Value) -> Result<serde_json::Value, String> {
+    Err(CONFIGURE_IN_SETTINGS.to_string())
 }
+
+/// The `opensearch_configure` answer.
+pub const CONFIGURE_IN_SETTINGS: &str = "opensearch_configure changes nothing: configure this \
+     in Settings. An operator sets the cluster URL (base_url), username and password in \
+     Settings → Plugins → opensearch; a plugin cannot write them. Use opensearch_status to check \
+     the connection.";
 
 // ── Small shared helpers ──────────────────────────────────────────────
 

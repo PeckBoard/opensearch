@@ -1,0 +1,258 @@
+{
+  "id": "opensearch",
+  "name": "OpenSearch",
+  "version": "1.0.0",
+  "description": "Query and manage an OpenSearch cluster from Peckboard sessions: cluster health, index listing, document CRUD, full query-DSL search, and a raw REST escape hatch, served as a WASM plugin.",
+  "concurrency": 1,
+  "deadline_secs": 90,
+  "capabilities": [
+    "settings",
+    "secrets",
+    "http"
+  ],
+  "network": {
+    "origin_settings": [
+      "base_url"
+    ],
+    "lan": true,
+    "loopback": true
+  },
+  "secrets": [
+    "password"
+  ],
+  "hooks": [
+    "mcp.tool.invoke"
+  ],
+  "settings": [
+    {
+      "id": "base_url",
+      "label": "OpenSearch URL",
+      "type": "url",
+      "description": "Root URL of the OpenSearch cluster, e.g. \"http://localhost:9200\". HTTPS needs a certificate the host trusts (self-signed demo certs will fail verification).",
+      "placeholder": "http://localhost:9200"
+    },
+    {
+      "id": "username",
+      "label": "Username",
+      "type": "string",
+      "description": "Basic-auth username for a security-enabled cluster (e.g. \"admin\"). Leave empty when security is disabled.",
+      "placeholder": "admin"
+    },
+    {
+      "id": "password",
+      "label": "Password",
+      "type": "string",
+      "description": "Basic-auth password paired with the username. Leave empty when security is disabled.",
+      "secret": true
+    }
+  ],
+  "mcp_tools": [
+    {
+      "name": "opensearch_status",
+      "description": "Check the OpenSearch connection: whether base_url (and credentials) are configured, and if so ping the cluster and report its name, distribution, version, and cluster health (status, nodes, shard counts). Start here when OpenSearch tools misbehave.",
+      "input_schema": {
+        "type": "object",
+        "properties": {},
+        "additionalProperties": false
+      }
+    },
+    {
+      "name": "opensearch_indices",
+      "description": "List the cluster's indices with health, open/close status, document count, shard layout, and on-disk size (GET /_cat/indices). Pass index to filter by name or wildcard pattern, e.g. \"logs-*\".",
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "index": {
+            "type": "string",
+            "description": "Only indices matching this name or wildcard pattern, e.g. \"logs-*\". Omit for all."
+          }
+        },
+        "additionalProperties": false
+      }
+    },
+    {
+      "name": "opensearch_search",
+      "description": "Run a search against an index (or comma list / wildcard pattern). Pass query as a full query-DSL object for structured queries and aggregations, or q as a Lucene query string (e.g. \"level:ERROR AND service:api\") for quick lookups. Returns trimmed hits (_index, _id, _score, _source) plus total and any aggregation results.",
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "index": {
+            "type": "string",
+            "description": "Index name, comma list, or wildcard pattern, e.g. \"logs-*\"."
+          },
+          "query": {
+            "type": "object",
+            "description": "Query-DSL object, e.g. {\"match\": {\"message\": \"timeout\"}}. Omit (and omit q) to match all."
+          },
+          "q": {
+            "type": "string",
+            "description": "Lucene query string alternative to query, e.g. \"level:ERROR\"."
+          },
+          "size": {
+            "type": "integer",
+            "description": "Max hits to return (default 10)."
+          },
+          "from": {
+            "type": "integer",
+            "description": "Offset for pagination (default 0)."
+          },
+          "sort": {
+            "description": "Sort spec: \"field:desc\" or an array of such strings / query-DSL sort objects.",
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "array"
+              }
+            ]
+          },
+          "fields": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Restrict _source to these fields, e.g. [\"message\", \"timestamp\"]."
+          },
+          "aggs": {
+            "type": "object",
+            "description": "Aggregations object, e.g. {\"levels\": {\"terms\": {\"field\": \"level\"}}}."
+          }
+        },
+        "required": [
+          "index"
+        ],
+        "additionalProperties": false
+      }
+    },
+    {
+      "name": "opensearch_get_doc",
+      "description": "Fetch one document by id (GET /{index}/_doc/{id}); returns its _source and version, or an error if it does not exist.",
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "index": {
+            "type": "string",
+            "description": "The index holding the document."
+          },
+          "id": {
+            "type": "string",
+            "description": "The document id."
+          }
+        },
+        "required": [
+          "index",
+          "id"
+        ],
+        "additionalProperties": false
+      }
+    },
+    {
+      "name": "opensearch_index_doc",
+      "description": "Store a JSON document. With id it overwrites that document (PUT); without, OpenSearch assigns an id (POST). The index is auto-created on first write with default settings. Set refresh:true to make the write immediately searchable (slower; leave off for bulk-ish loops).",
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "index": {
+            "type": "string",
+            "description": "The index to write to."
+          },
+          "document": {
+            "type": "object",
+            "description": "The JSON document body to store."
+          },
+          "id": {
+            "type": "string",
+            "description": "Document id; omit to let OpenSearch assign one."
+          },
+          "refresh": {
+            "type": "boolean",
+            "description": "Make the write visible to search immediately (default false)."
+          }
+        },
+        "required": [
+          "index",
+          "document"
+        ],
+        "additionalProperties": false
+      }
+    },
+    {
+      "name": "opensearch_delete_doc",
+      "description": "Delete one document by id (DELETE /{index}/_doc/{id}). Takes effect immediately; be sure before deleting. Errors if the document does not exist.",
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "index": {
+            "type": "string",
+            "description": "The index holding the document."
+          },
+          "id": {
+            "type": "string",
+            "description": "The document id to delete."
+          },
+          "refresh": {
+            "type": "boolean",
+            "description": "Make the deletion visible to search immediately (default false)."
+          }
+        },
+        "required": [
+          "index",
+          "id"
+        ],
+        "additionalProperties": false
+      }
+    },
+    {
+      "name": "opensearch_request",
+      "description": "Escape hatch: call any OpenSearch REST endpoint on the configured cluster — mappings (GET /{index}/_mapping), index creation with explicit settings (PUT /{index}), _bulk, _cat APIs, reindex, cluster settings. body may be a JSON object, or a string sent verbatim (NDJSON for _bulk — end it with a newline). Destructive endpoints (DELETE /{index}, _delete_by_query) take effect immediately; be sure before calling them.",
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "method": {
+            "type": "string",
+            "enum": [
+              "GET",
+              "HEAD",
+              "POST",
+              "PUT",
+              "PATCH",
+              "DELETE"
+            ],
+            "description": "HTTP method (default GET)."
+          },
+          "path": {
+            "type": "string",
+            "description": "Absolute API path incl. query string, e.g. \"/logs/_mapping\" or \"/_cat/shards?v&format=json\"."
+          },
+          "body": {
+            "description": "Request body: JSON object, or string sent verbatim (e.g. NDJSON for /_bulk).",
+            "anyOf": [
+              {
+                "type": "object"
+              },
+              {
+                "type": "array"
+              },
+              {
+                "type": "string"
+              }
+            ]
+          }
+        },
+        "required": [
+          "path"
+        ],
+        "additionalProperties": false
+      }
+    },
+    {
+      "name": "opensearch_configure",
+      "description": "Explains where the OpenSearch connection is configured. The cluster URL (base_url), username and password are set by the operator in Settings → Plugins → opensearch; a plugin cannot write them, so this tool changes nothing and answers with that instruction. Use opensearch_status to check the connection.",
+      "input_schema": {
+        "type": "object",
+        "properties": {}
+      }
+    }
+  ]
+}

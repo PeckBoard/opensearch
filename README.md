@@ -1,9 +1,10 @@
 # Peckboard OpenSearch Plugin
 
-A self-contained [Extism](https://extism.org) WASM plugin that exposes an
-[OpenSearch](https://opensearch.org) cluster's REST API to Peckboard sessions
-as MCP tools. It talks to the cluster directly (no separate MCP server
-process needed) and also works against Elasticsearch-compatible clusters.
+A self-contained WebAssembly component plugin (Peckboard plugin SDK) that
+exposes an [OpenSearch](https://opensearch.org) cluster's REST API to
+Peckboard sessions as MCP tools. It talks to the cluster directly (no separate
+MCP server process needed) and also works against Elasticsearch-compatible
+clusters.
 
 ## Tools
 
@@ -16,70 +17,57 @@ process needed) and also works against Elasticsearch-compatible clusters.
 | `opensearch_index_doc` | Store a document (`PUT` with id, `POST` without); optional `refresh:true` for immediate searchability. |
 | `opensearch_delete_doc` | Delete one document by id. Immediate — be sure. |
 | `opensearch_request` | Escape hatch: any method + path + body against the cluster (mappings, `_bulk` NDJSON via string body, `_cat`, reindex, index creation/deletion). |
-| `opensearch_configure` | Set `base_url` / `username` / `password` from a session and verify by pinging the cluster. |
+| `opensearch_configure` | Answers where to configure the connection (Settings); it changes nothing. |
 
 Responses are trimmed to what a session acts on (hits, totals, health) rather
 than the full REST payloads, to keep transcripts small.
 
 ## Configuration
 
-Three settings, resolved from the plugin's settings namespace:
+Three settings, edited by the operator in Settings → Plugins → opensearch →
+Settings:
 
 - `base_url` (required) — e.g. `http://localhost:9200`.
 - `username` / `password` (optional) — HTTP basic auth for clusters with the
   security plugin enabled. Leave empty for security-disabled clusters.
 
-They get there in one of three ways (file wins on restart):
+`base_url` names the only origin the plugin may reach and `password` is a
+secret, so they are written only through the admin settings API: the plugin
+cannot change them, `opensearch_configure` only points to Settings, and
+Peckboard's `config.json` no longer seeds them. If the operator does not grant
+the `password` secret, the plugin logs it and connects without a password.
 
-1. **Settings UI** — Settings → Plugins → opensearch → Settings.
-2. **config.json** — under `plugins.opensearch.config`:
-   ```json
-   {
-     "plugins": {
-       "opensearch": {
-         "enabled": true,
-         "config": {
-           "base_url": "http://localhost:9200",
-           "username": "admin",
-           "password": "REPLACE_ME"
-         }
-       }
-     }
-   }
-   ```
-3. **`opensearch_configure` tool** — convenient, but the password passes
-   through the chat transcript.
-
-> **TLS note.** Outbound HTTP goes through Peckboard's `peckboard_http_request`
-> host function, which verifies certificates with the host's trust store and
-> has no insecure-skip option. A cluster serving the stock self-signed demo
-> cert will fail verification — use plain `http://` (e.g. a dev cluster with
+> **TLS note.** Outbound HTTP goes through Peckboard's `http-request` host
+> function, which verifies certificates with the host's trust store and has
+> no insecure-skip option. A cluster serving the stock self-signed demo cert
+> will fail verification — use plain `http://` (e.g. a dev cluster with
 > `DISABLE_SECURITY_PLUGIN=true` / `plugins.security.disabled: true`), or give
 > the cluster a certificate the host trusts.
 
-## Permissions
+## Capabilities
 
-- `provide_mcp_tools` — registers the `opensearch_*` tools into sessions.
-- `http_request` — outbound HTTP including private/LAN targets, so a
-  self-hosted cluster on the local network is reachable. The operator approves
-  both at install.
+- `settings` — read its own settings.
+- `secrets` — read the secret `password`.
+- `http` — outbound HTTP to **the origin in setting `base_url` only**, with LAN
+  and loopback addresses allowed so a self-hosted cluster is reachable (untick
+  them at consent for a public cluster). The host checks every request after
+  DNS resolution.
 
 ## Build
 
-The plugin targets `wasm32-unknown-unknown`.
+A WebAssembly component for `wasm32-wasip2`, packed with `manifest.json` by
+`peck-plugin` (from the Peckboard plugin SDK):
 
 ```bash
 ./build.sh
-# artifact: target/wasm32-unknown-unknown/release/peckboard_opensearch_plugin.wasm
+# artifact: dist/opensearch.wasm
 ```
 
 ## Install
 
-Via the Peckboard plugin registry (Settings → Plugins), or by hand: copy the
-artifact to `<dataDir>/plugins/opensearch.wasm` (the config key is the file
-stem) and restart Peckboard.
-
-## Try it against a throwaway cluster
+Via the Peckboard plugin registry (Settings → Plugins), or from the Plugins
+screen with `dist/opensearch.wasm`. Pushing to `component-port` or a `v*` tag
+runs `.github/workflows/release.yml` (the SDK's reusable build workflow).
 
 ```bash
 docker run -d --name opensearch-dev -p 9200:9200 \
@@ -89,15 +77,16 @@ curl -s http://localhost:9200 | jq .version
 ```
 
 Then `opensearch_configure` with `base_url: "http://localhost:9200"`.
-
+Then set `base_url` to `http://localhost:9200` in Settings → Plugins →
+opensearch.
 ## Development
 
 ```bash
 cargo test        # pure-logic tests on the host target
+cargo test        # pure-logic tests and the tools against a fake cluster (host mock)
 cargo clippy --all-targets -- -D warnings
 cargo fmt --check
-./build.sh        # wasm release build
-```
+./build.sh        # component build + pack + check
 
 ## Repository
 

@@ -2,18 +2,12 @@
 //! authenticate against it.
 //!
 //! Three values (`base_url` required; `username` + `password` optional, for
-//! clusters with the security plugin enabled) are stored in the plugin's own
-//! settings namespace (`peckboard_get/set_plugin_setting`). They get there in
-//! one of three ways:
-//!
-//! - the operator edits them in Peckboard's Settings UI (Plugins → opensearch
-//!   → Settings) — the manifest declares the fields, and the form writes the
-//!   same settings rows read here;
-//! - the operator puts them in Peckboard's `config.json` under
-//!   `plugins.opensearch.config` — the plugin's `init` export seeds the
-//!   settings from that block on every (re)start, so the file wins; or
-//! - a session calls the `opensearch_configure` tool (convenient, but the
-//!   password then passes through the chat transcript).
+//! clusters with the security plugin enabled) are plugin settings the operator
+//! edits in Peckboard's Settings UI (Plugins → opensearch → Settings).
+//! `base_url` names the only origin the plugin's network grant reaches and
+//! `password` is a secret, so both are written only through the admin
+//! settings API: the plugin reads its settings (`get-plugin-setting`) and
+//! never writes them. Peckboard's `config.json` no longer seeds them.
 
 use crate::host::{HostFn, call_host};
 
@@ -83,36 +77,39 @@ pub fn encode_segment(s: &str) -> String {
     out
 }
 
-/// `password` shortened for echoing back to a session: enough to recognise,
-/// never enough to reuse.
-pub fn mask_secret(secret: &str) -> String {
-    let chars: Vec<char> = secret.chars().collect();
-    if chars.len() <= 8 {
-        return "****".to_string();
-    }
-    let head: String = chars[..2].iter().collect();
-    format!("{head}…({} chars)", chars.len())
-}
-
 /// Load the configuration from plugin settings; a helpful error when the
 /// cluster URL is missing.
 pub fn load() -> Result<Config, String> {
     let base_url = get_setting("base_url")?.unwrap_or_default();
     if base_url.trim().is_empty() {
-        return Err(
-            "opensearch is not configured. Set the cluster URL in Settings → Plugins → \
-             opensearch, or set base_url (e.g. \"http://localhost:9200\") — plus username and \
-             password for a security-enabled cluster — with the opensearch_configure tool, or \
-             put them in Peckboard's config.json under plugins.opensearch.config and restart."
-                .to_string(),
-        );
+        return Err(NOT_CONFIGURED.to_string());
     }
     let non_empty = |v: Option<String>| v.map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
     Ok(Config {
         base_url: base_url.trim().to_string(),
         username: non_empty(get_setting("username")?),
-        password: non_empty(get_setting("password")?),
+        password: non_empty(optional_secret("password")),
     })
+}
+
+/// Where the connection is configured, for an unconfigured plugin.
+pub const NOT_CONFIGURED: &str = "opensearch is not configured. Configure this in Settings: an \
+     operator sets the cluster URL (base_url, e.g. \"http://localhost:9200\") — plus username and \
+     password for a security-enabled cluster — in Settings → Plugins → opensearch.";
+
+/// An optional secret: when the operator did not grant it (or the read
+/// fails), log why and carry on without it, as for an unset value.
+fn optional_secret(key: &str) -> Option<String> {
+    match get_setting(key) {
+        Ok(v) => v,
+        Err(e) => {
+            peckboard_plugin_sdk::host::log_at(
+                "warn",
+                &format!("opensearch: setting '{key}' could not be read, using none: {e}"),
+            );
+            None
+        }
+    }
 }
 
 pub fn get_setting(key: &str) -> Result<Option<String>, String> {
@@ -123,14 +120,6 @@ pub fn get_setting(key: &str) -> Result<Option<String>, String> {
         // Tolerate a non-string value (e.g. hand-edited): keep its JSON text.
         Some(v) => Some(v.to_string()),
     })
-}
-
-pub fn set_setting(key: &str, value: &str) -> Result<(), String> {
-    call_host(
-        HostFn::SetPluginSetting,
-        &serde_json::json!({ "key": key, "value": value }),
-    )?;
-    Ok(())
 }
 
 #[cfg(test)]
@@ -191,13 +180,5 @@ mod tests {
         assert_eq!(encode_segment("naïve"), "na%C3%AFve");
         // `*` and `,` stay literal: index patterns and lists rely on them.
         assert_eq!(encode_segment("logs-*,metrics-*"), "logs-*,metrics-*");
-    }
-
-    #[test]
-    fn secret_masking_never_leaks() {
-        assert_eq!(mask_secret("admin"), "****");
-        let masked = mask_secret("correct-horse-battery");
-        assert!(masked.starts_with("co"), "{masked}");
-        assert!(!masked.contains("battery"), "{masked}");
     }
 }

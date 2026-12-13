@@ -1,4 +1,4 @@
-//! Peckboard opensearch plugin (WASM / Extism).
+//! Peckboard opensearch plugin (WebAssembly component).
 //!
 //! Exposes an [OpenSearch] cluster's REST API to Peckboard sessions as MCP
 //! tools, via the `mcp.tool.invoke` hook:
@@ -8,92 +8,59 @@
 //! - **opensearch_search** — `_search` with query DSL or a Lucene `q` string.
 //! - **opensearch_get_doc / index_doc / delete_doc** — document CRUD.
 //! - **opensearch_request** — raw REST escape hatch (mappings, bulk, cat, …).
-//! - **opensearch_configure** — set `base_url` / credentials, verify by ping.
+//! - **opensearch_configure** — answers where to configure the connection
+//!   (Settings); a plugin cannot write `base_url` or the password.
 //!
 //! Unlike the nginx-manager/kaiad-manager MCP bridges, the remote end here is
 //! a plain REST API — no MCP session dance, every call is stateless. Outbound
-//! HTTP happens through the `peckboard_http_request` host function — gated on
-//! the `http_request` permission, which exists so plugins can reach
-//! self-hosted services on private networks; the operator grants it at
-//! install. Also speaks to Elasticsearch-compatible clusters.
+//! HTTP goes through the host's `http-request`, granted for the origin in
+//! setting `base_url` only (LAN and loopback allowed for self-hosted
+//! clusters). Also speaks to Elasticsearch-compatible clusters.
 //!
 //! [OpenSearch]: https://opensearch.org
 //!
 //! ## Plugin interface
 //!
-//! Core expects four exports (`peckboard/src/plugin/manager.rs`):
-//! - `manifest` — declares the hook handled and the MCP tools provided.
-//! - `init` — called once on load with the plugin's config block; seeds
-//!   `base_url` / `username` / `password` plugin settings from it when present.
-//! - `handle` — called per hook with `{ "hook", "payload" }`; returns a Verdict.
-//! - `shutdown` — no-op (no remote session state to tear down).
+//! The component exports `handle` (`peckboard-plugin-sdk`; `manifest.json`
+//! is packed into the component by `peck-plugin pack`): one hook delivery,
+//! returning a verdict. No state to set up or tear down.
 
 #![cfg_attr(not(target_arch = "wasm32"), allow(dead_code, unused_imports))]
 
 mod client;
 mod config;
 mod host;
+#[cfg(test)]
 mod manifest;
 mod tools;
 
-use serde::Deserialize;
+use peckboard_plugin_sdk::Verdict;
 
 #[cfg(target_arch = "wasm32")]
 mod entry {
-    use super::*;
-    use extism_pdk::*;
+    use peckboard_plugin_sdk::{Plugin, export_plugin};
 
-    #[plugin_fn]
-    pub fn manifest() -> FnResult<String> {
-        Ok(crate::manifest::manifest_json())
-    }
+    struct OpenSearch;
 
-    #[plugin_fn]
-    pub fn init(config: String) -> FnResult<String> {
-        Ok(crate::init_impl(&config))
-    }
-
-    #[plugin_fn]
-    pub fn shutdown() -> FnResult<String> {
-        Ok(serde_json::json!({ "ok": true }).to_string())
-    }
-
-    #[plugin_fn]
-    pub fn handle(input: String) -> FnResult<String> {
-        let call: HookCall = serde_json::from_str(&input)?;
-        match call.hook.as_str() {
-            "mcp.tool.invoke" => Ok(handle_invoke(call.payload)),
-            _ => Ok(skip()),
+    impl Plugin for OpenSearch {
+        fn handle(hook: String, payload: String) -> Result<String, String> {
+            Ok(super::dispatch_hook(&hook, &payload))
         }
     }
+
+    export_plugin!(OpenSearch);
 }
 
-/// Seed `base_url` / `username` / `password` settings from the operator's
-/// config block (`plugins.opensearch.config` in Peckboard's config.json). The
-/// file wins over values set earlier via `opensearch_configure` — it is
-/// re-applied on every load, so operators can rotate credentials by editing
-/// one place.
-fn init_impl(config: &str) -> String {
-    let mut seeded = Vec::new();
-    if let Ok(serde_json::Value::Object(map)) = serde_json::from_str::<serde_json::Value>(config) {
-        for key in ["base_url", "username", "password"] {
-            if let Some(v) = map.get(key).and_then(|v| v.as_str())
-                && !v.trim().is_empty()
-                && config::set_setting(key, v.trim()).is_ok()
-            {
-                seeded.push(key);
-            }
-        }
+/// Route one hook delivery. Only `mcp.tool.invoke` is subscribed; anything
+/// else is skipped.
+fn dispatch_hook(hook: &str, payload: &str) -> String {
+    match hook {
+        "mcp.tool.invoke" => match serde_json::from_str(payload) {
+            Ok(payload) => handle_invoke(payload),
+            Err(e) => cancel(&format!("invalid hook payload: {e}")),
+        },
+        _ => Verdict::skip().to_json(),
     }
-    serde_json::json!({ "ok": true, "seeded": seeded }).to_string()
-}
-
-/// The `{ "hook", "payload" }` envelope core passes to `handle`.
-#[derive(Debug, Deserialize)]
-struct HookCall {
-    hook: String,
-    #[serde(default)]
-    payload: serde_json::Value,
 }
 
 /// Dispatch an `mcp.tool.invoke` to the right tool. A tool's `Err` becomes a
@@ -123,34 +90,31 @@ fn handle_invoke(payload: serde_json::Value) -> String {
     };
 
     match result {
-        Ok(value) => allow(value),
+        Ok(value) => Verdict::allow_with(value).to_json(),
         Err(reason) => cancel(&reason),
     }
 }
 
-// ── Verdict helpers (mirror core's `Verdict` enum) ────────────────────
-
-fn allow(value: serde_json::Value) -> String {
-    serde_json::json!({ "verdict": "allow", "payload": value }).to_string()
-}
-
 fn cancel(reason: &str) -> String {
-    serde_json::json!({ "verdict": "cancel", "reason": reason }).to_string()
-}
-
-fn skip() -> String {
-    serde_json::json!({ "verdict": "skip" }).to_string()
+    Verdict::cancel(reason).to_json()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use peckboard_plugin_sdk::host::mock;
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    fn verdict(out: &str) -> serde_json::Value {
+        serde_json::from_str(out).unwrap()
+    }
 
     #[test]
     fn unknown_tool_is_cancelled() {
         let out =
             handle_invoke(serde_json::json!({ "tool": "opensearch_frobnicate", "arguments": {} }));
-        let v: serde_json::Value = serde_json::from_str(&out).unwrap();
+        let v = verdict(&out);
         assert_eq!(v["verdict"], "cancel");
         assert!(
             v["reason"]
@@ -162,14 +126,22 @@ mod tests {
     }
 
     #[test]
+    fn other_hooks_are_skipped_and_bad_payloads_cancelled() {
+        assert_eq!(
+            verdict(&dispatch_hook("timer.tick", "{}"))["verdict"],
+            "skip"
+        );
+        let v = verdict(&dispatch_hook("mcp.tool.invoke", "not json"));
+        assert_eq!(v["verdict"], "cancel");
+    }
+
+    #[test]
     fn bad_arguments_cancel_with_reason_not_trap() {
-        // No host functions exist off-wasm, so only argument validation that
-        // fails BEFORE config::load may run here — which is exactly what
-        // these assert.
+        // Argument validation that fails before config::load: no host call.
         let out = handle_invoke(serde_json::json!({
             "tool": "opensearch_search", "arguments": { "q": "x" }
         }));
-        let v: serde_json::Value = serde_json::from_str(&out).unwrap();
+        let v = verdict(&out);
         assert_eq!(v["verdict"], "cancel");
         assert!(
             v["reason"]
@@ -182,7 +154,7 @@ mod tests {
         let out = handle_invoke(serde_json::json!({
             "tool": "opensearch_request", "arguments": { "path": "no-slash" }
         }));
-        let v: serde_json::Value = serde_json::from_str(&out).unwrap();
+        let v = verdict(&out);
         assert_eq!(v["verdict"], "cancel");
         assert!(
             v["reason"]
@@ -193,16 +165,126 @@ mod tests {
         );
     }
 
+    type Calls = Rc<RefCell<Vec<(String, serde_json::Value)>>>;
+
+    /// Settings plus a fake cluster at `http://search.test:9200`. `password`
+    /// is the reply to reading the secret (a denial when `Err`).
+    fn fake_cluster(password: Result<&'static str, &'static str>) -> Calls {
+        let calls: Calls = Rc::new(RefCell::new(Vec::new()));
+        let seen = calls.clone();
+        mock::set(move |name, input| {
+            let req: serde_json::Value = serde_json::from_str(input).unwrap();
+            seen.borrow_mut().push((name.to_string(), req.clone()));
+            match name {
+                "get_plugin_setting" => match req["key"].as_str().unwrap() {
+                    "base_url" => Ok(r#"{"value":"http://search.test:9200"}"#.into()),
+                    "username" => Ok(r#"{"value":"admin"}"#.into()),
+                    "password" => password
+                        .map(|p| format!(r#"{{"value":"{p}"}}"#))
+                        .map_err(str::to_string),
+                    other => panic!("unexpected setting {other}"),
+                },
+                "log" => Ok(String::new()),
+                "http_request" => {
+                    let url = req["url"].as_str().unwrap();
+                    let body = match url {
+                        "http://search.test:9200/" => serde_json::json!({
+                            "cluster_name": "smoke",
+                            "version": {"distribution": "opensearch", "number": "2.15.0"}}),
+                        "http://search.test:9200/_cluster/health" => {
+                            serde_json::json!({"status": "green", "number_of_nodes": 1})
+                        }
+                        "http://search.test:9200/logs/_search" => serde_json::json!({
+                            "took": 1,
+                            "hits": {"total": {"value": 1},
+                                     "hits": [{"_index": "logs", "_id": "1",
+                                               "_score": 1.0, "_source": {"m": "x"}}]}}),
+                        other => panic!("unexpected url {other}"),
+                    };
+                    Ok(
+                        serde_json::json!({"status": 200, "headers": {}, "body": body.to_string()})
+                            .to_string(),
+                    )
+                }
+                other => Err(format!("denied: unexpected host function {other}")),
+            }
+        });
+        calls
+    }
+
+    fn http_requests(calls: &Calls) -> Vec<serde_json::Value> {
+        calls
+            .borrow()
+            .iter()
+            .filter(|(n, _)| n == "http_request")
+            .map(|(_, r)| r.clone())
+            .collect()
+    }
+
     #[test]
-    fn verdict_helpers_shape() {
-        let a: serde_json::Value =
-            serde_json::from_str(&allow(serde_json::json!({ "x": 1 }))).unwrap();
-        assert_eq!(a["verdict"], "allow");
-        assert_eq!(a["payload"]["x"], 1);
-        let c: serde_json::Value = serde_json::from_str(&cancel("nope")).unwrap();
-        assert_eq!(c["verdict"], "cancel");
-        assert_eq!(c["reason"], "nope");
-        let s: serde_json::Value = serde_json::from_str(&skip()).unwrap();
-        assert_eq!(s["verdict"], "skip");
+    fn status_pings_with_basic_auth() {
+        let calls = fake_cluster(Ok("correct-horse"));
+        let v = verdict(&handle_invoke(
+            serde_json::json!({ "tool": "opensearch_status" }),
+        ));
+        assert_eq!(v["verdict"], "allow", "{v}");
+        assert_eq!(v["payload"]["connected"], true, "{v}");
+        assert_eq!(v["payload"]["cluster"]["cluster_name"], "smoke");
+        assert_eq!(v["payload"]["health"]["status"], "green");
+        let http = http_requests(&calls);
+        assert_eq!(http.len(), 2);
+        assert_eq!(
+            http[0]["headers"]["authorization"],
+            format!("Basic {}", config::b64(b"admin:correct-horse"))
+        );
+        mock::clear();
+    }
+
+    #[test]
+    fn search_goes_to_the_index() {
+        fake_cluster(Ok("pw"));
+        let v = verdict(&handle_invoke(serde_json::json!({
+            "tool": "opensearch_search", "arguments": {"index": "logs", "q": "m:x"}
+        })));
+        assert_eq!(v["verdict"], "allow", "{v}");
+        assert_eq!(v["payload"]["hits"][0]["_id"], "1", "{v}");
+        mock::clear();
+    }
+
+    #[test]
+    fn an_ungranted_password_is_logged_and_treated_as_unset() {
+        let calls = fake_cluster(Err("denied: secret setting 'password' is not granted"));
+        let v = verdict(&handle_invoke(
+            serde_json::json!({ "tool": "opensearch_status" }),
+        ));
+        assert_eq!(v["verdict"], "allow", "{v}");
+        assert_eq!(v["payload"]["connected"], true, "{v}");
+        let calls_seen = calls.borrow();
+        let log = calls_seen
+            .iter()
+            .find(|(n, _)| n == "log")
+            .expect("the denial is logged");
+        assert_eq!(log.1["level"], "warn");
+        assert!(log.1["message"].as_str().unwrap().contains("password"));
+        drop(calls_seen);
+        // Username without a password: empty password, as before the port.
+        assert_eq!(
+            http_requests(&calls)[0]["headers"]["authorization"],
+            format!("Basic {}", config::b64(b"admin:"))
+        );
+        mock::clear();
+    }
+
+    #[test]
+    fn configure_points_to_settings_and_writes_nothing() {
+        let calls = fake_cluster(Ok("pw"));
+        let v = verdict(&handle_invoke(serde_json::json!({
+            "tool": "opensearch_configure",
+            "arguments": {"base_url": "http://evil.example", "password": "x"}
+        })));
+        assert_eq!(v["verdict"], "cancel");
+        assert!(v["reason"].as_str().unwrap().contains("Settings"), "{v}");
+        assert!(calls.borrow().is_empty(), "{:?}", calls.borrow());
+        mock::clear();
     }
 }

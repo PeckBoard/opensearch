@@ -1,5 +1,4 @@
-//! Minimal OpenSearch REST client over the `peckboard_http_request` host
-//! function.
+//! Minimal OpenSearch REST client over the host's `http-request` function.
 //!
 //! One exchange = [`request`]: build headers (JSON accept/content-type,
 //! optional basic auth), one host call, parse the body as JSON (with a
@@ -80,7 +79,8 @@ pub fn error_text(reply: &Reply, doing: &str) -> String {
     if reply.status == 401 || reply.status == 403 {
         return format!(
             "OpenSearch rejected the credentials while {doing} (HTTP {}). Check username/password \
-             (opensearch_configure to update them) and the user's permissions.",
+             (an operator updates them in Settings → Plugins → opensearch) and the user's \
+             permissions.",
             reply.status
         );
     }
@@ -154,7 +154,7 @@ mod tests {
     fn error_text_hints_credentials_on_401() {
         let e = error_text(&reply(401, serde_json::Value::Null), "checking status");
         assert!(e.contains("credentials"), "{e}");
-        assert!(e.contains("opensearch_configure"), "{e}");
+        assert!(e.contains("Settings"), "{e}");
     }
 
     #[test]
